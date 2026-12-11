@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 describe("Dashboard sidebar visibility", () => {
-  it("keeps the requested Teacher navigation items hidden while leaving Aktiviti available for the teacher library", () => {
+  it("keeps unavailable Teacher navigation hidden while leaving Aktiviti and Tugasan enabled", () => {
     const sidebar = readFileSync(new URL("../src/components/dashboard/Sidebar.tsx", import.meta.url), "utf8");
 
     expect(sidebar).toContain('const temporarilyHiddenTeacherNavTitles = new Set([');
@@ -25,6 +25,8 @@ describe("Dashboard sidebar visibility", () => {
     expect(sidebar).toContain('title: "Murid", url: "/guru/murid"');
     expect(sidebar).toContain('title: "Aktiviti"');
     expect(sidebar).toContain('url: "/guru/aktiviti"');
+    expect(sidebar).toContain('title: "Tugasan", url: "/guru/tugasan"');
+    expect(sidebar).not.toContain('  "Tugasan",');
     expect(sidebar).toContain('roles: ["TEACHER"]');
   });
 });

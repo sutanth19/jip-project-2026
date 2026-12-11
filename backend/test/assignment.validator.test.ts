@@ -23,6 +23,17 @@ test("Assignment migration is additive", async () => {
   assert.doesNotMatch(sql, /\bDROP\b/i);
 });
 
+test("Assignment follow-up migration removes the invalid one-to-one digitalActivity uniqueness and keeps a normal lookup index", async () => {
+  const sql = await readFile(new URL("../prisma/migrations/20260830093000_assignment_digital_activity_many/migration.sql", import.meta.url), "utf8");
+  const schema = await readFile(new URL("../prisma/schema.prisma", import.meta.url), "utf8");
+
+  assert.match(sql, /DROP INDEX IF EXISTS "assignments_digitalActivityId_key"/);
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS "assignments_digitalActivityId_idx" ON "assignments"\("digitalActivityId"\)/);
+  assert.match(schema, /assignments\s+Assignment\[\]/);
+  assert.match(schema, /model Assignment[\s\S]*digitalActivityId\s+String\s+@db\.Uuid[\s\S]*@@index\(\[digitalActivityId\]\)/);
+  assert.doesNotMatch(schema, /model Assignment[\s\S]*digitalActivityId\s+String\s+@unique/);
+});
+
 test("Assignment service keeps teacher assignment creation scoped to active published activity targets", async () => {
   const source = await readFile(new URL("../src/services/assignment.service.ts", import.meta.url), "utf8");
 
@@ -52,6 +63,14 @@ test("Assignment service derives real status, persists targets, and scopes teach
   assert.match(source, /function ensureTeacherOwnsAssignment/);
   assert.match(source, /record\.assignedByTeacher\.id !== context\.actor\.profileId \|\| record\.school\.id !== context\.actor\.schoolId/);
   assert.match(source, /record\.status !== AssignmentStatus\.DRAFT && record\.status !== AssignmentStatus\.SCHEDULED && record\.status !== AssignmentStatus\.ACTIVE/);
+  assert.match(source, /studentId: true, fullName: true, schoolId: true/);
+  assert.match(source, /remedialSkill: \{ select: \{ id: true, code: true, name: true \} \}/);
+  assert.match(source, /studentId: target\.student\.studentId/);
+  assert.match(source, /remedialSkill: target\.student\.remedialSkill/);
+  assert.match(source, /digitalActivityId: input\.digitalActivityId,/);
+  assert.match(source, /function mapUniqueConstraintError/);
+  assert.match(source, /if \(!\(caught instanceof Prisma\.PrismaClientKnownRequestError\) \|\| caught\.code !== "P2002"\) return null;/);
+  assert.match(source, /ASSIGNMENT_CONFLICT/);
 });
 
 test("Assignment service rejects duplicate targets and invalid schedules", async () => {
@@ -61,4 +80,20 @@ test("Assignment service rejects duplicate targets and invalid schedules", async
   assert.match(source, /if \(input\.startAt && input\.dueAt && input\.dueAt < input\.startAt\) throw invalidSchedule\("Tarikh tamat mesti selepas tarikh mula\."\)/);
   assert.match(source, /if \(input\.dueAt && input\.availableUntil && input\.availableUntil < input\.dueAt\) throw invalidSchedule\("Tarikh tutup mesti sama atau selepas tarikh tamat\."\)/);
   assert.match(source, /if \(input\.startAt && input\.availableUntil && input\.availableUntil < input\.startAt\) throw invalidSchedule\("Tarikh tutup mesti selepas tarikh mula\."\)/);
+});
+
+test("Student assignment delivery stays scoped to student targets, enriches safe activity data, and opens only AVAILABLE assignments", async () => {
+  const source = await readFile(new URL("../src/services/assignment.service.ts", import.meta.url), "utf8");
+
+  assert.match(source, /description: true,/);
+  assert.match(source, /estimatedMinutes: true,/);
+  assert.match(source, /mediaLinks: \{/);
+  assert.match(source, /function safeActivityMedia/);
+  assert.match(source, /url: getStorageAdapter\(\)\.getPublicUrl\(media\.mediaKey\)/);
+  assert.match(source, /studentTargets: \{ some: \{ studentId: student\.id \} \}/);
+  assert.match(source, /classTargets: \{ some: \{ classId: student\.classId \} \}/);
+  assert.match(source, /if \(query\.status === "CLOSED"\) return \["CLOSED", "EXPIRED", "CANCELLED", "ARCHIVED"\]\.includes\(currentAvailability\.status\)/);
+  assert.match(source, /canOpen: currentAvailability\.status === "AVAILABLE"/);
+  assert.match(source, /if \(currentAvailability\.status !== "AVAILABLE"\) throw err\("ASSIGNMENT_NOT_AVAILABLE", 403, "Tugasan tidak tersedia\."\)/);
+  assert.match(source, /const \[attempt, activity\] = await Promise\.all\(\[openOrResumeAttempt\(id, context\), studentDeliveryActivity\(record\.digitalActivity\.id\)\]\)/);
 });

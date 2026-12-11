@@ -2,6 +2,7 @@ import { AccountStatus, AssignmentPriority, AssignmentStatus, Prisma, UserRole }
 import { prisma } from "../config/prisma.js";
 import { AppError } from "../errors/app-error.js";
 import type { AuthenticatedSession } from "../middleware/auth.middleware.js";
+import { getStorageAdapter } from "../storage/storage.service.js";
 import { dispatchAuditEvent, type AuditEvent, type AuditEventDispatcher } from "./audit.service.js";
 import { openOrResumeAttempt } from "./attempt.service.js";
 import { studentDeliveryActivity } from "./digitalActivity.service.js";
@@ -9,7 +10,37 @@ import type { CreateAssignmentRequest, ListAssignmentsQuery, ParentAssignmentsQu
 
 export interface AssignmentServiceContext { actor: AuthenticatedSession; requestIp?: string | null; userAgent?: string | null; }
 interface Deps { auditDispatcher?: AuditEventDispatcher; now?: () => Date; }
-const assignmentInclude = { digitalActivity: { select: { id: true, title: true, instructions: true, status: true, activityTemplate: { select: { rendererKey: true } } } }, school: { select: { id: true, schoolName: true } }, assignedByTeacher: { select: { id: true, fullName: true, schoolId: true, user: { select: { accountStatus: true } } } }, classTargets: { select: { classId: true, schoolClass: { select: { id: true, className: true, schoolId: true, accountStatus: true, teacherId: true } } } }, studentTargets: { select: { studentId: true, student: { select: { id: true, fullName: true, schoolId: true, user: { select: { accountStatus: true } }, class: { select: { id: true, className: true, teacherId: true } } } } } } } satisfies Prisma.AssignmentInclude;
+const assignmentInclude = {
+  digitalActivity: {
+    select: {
+      id: true,
+      title: true,
+      instructions: true,
+      description: true,
+      difficulty: true,
+      estimatedMinutes: true,
+      status: true,
+      mediaLinks: {
+        orderBy: [{ mediaRole: "asc" }, { sequence: "asc" }],
+        select: {
+          id: true,
+          mediaKey: true,
+          mediaRole: true,
+          mimeType: true,
+          label: true,
+          altText: true,
+          sequence: true,
+          isPrimary: true,
+        },
+      },
+      activityTemplate: { select: { code: true, name: true, rendererKey: true, category: true } },
+    },
+  },
+  school: { select: { id: true, schoolName: true } },
+  assignedByTeacher: { select: { id: true, fullName: true, schoolId: true, user: { select: { accountStatus: true } } } },
+  classTargets: { select: { classId: true, schoolClass: { select: { id: true, className: true, schoolId: true, accountStatus: true, teacherId: true } } } },
+  studentTargets: { select: { studentId: true, student: { select: { id: true, studentId: true, fullName: true, schoolId: true, user: { select: { accountStatus: true } }, class: { select: { id: true, className: true, teacherId: true } }, remedialSkill: { select: { id: true, code: true, name: true } } } } } },
+} satisfies Prisma.AssignmentInclude;
 type AssignmentRecord = Prisma.AssignmentGetPayload<{ include: typeof assignmentInclude }>;
 export type Context = AssignmentServiceContext;
 function err(code: string, status: number, message: string, details?: unknown): AppError { return new AppError(code, status, message, details); }
@@ -19,7 +50,24 @@ const schoolContextRequired = () => err("AUTH_SCHOOL_CONTEXT_REQUIRED", 403, "Gu
 const invalidTarget = (message: string) => err("ASSIGNMENT_TARGET_INVALID", 400, message);
 const invalidSchedule = (message: string) => err("ASSIGNMENT_SCHEDULE_INVALID", 400, message);
 const duplicateTarget = () => err("ASSIGNMENT_TARGET_DUPLICATE", 409, "Sasaran tugasan telah dipilih berulang kali.");
+function mapUniqueConstraintError(caught: unknown): AppError | null {
+  if (!(caught instanceof Prisma.PrismaClientKnownRequestError) || caught.code !== "P2002") return null;
+  return err("ASSIGNMENT_CONFLICT", 409, "Konflik data tugasan dikesan. Sila semak sasaran tugasan dan cuba semula.");
+}
 function safeDate(value: Date | null | undefined): string | null { return value ? value.toISOString() : null; }
+function safeActivityMedia(record: AssignmentRecord["digitalActivity"]) {
+  return record.mediaLinks.map((media) => ({
+    id: media.id,
+    mediaKey: media.mediaKey,
+    mediaRole: media.mediaRole,
+    mimeType: media.mimeType,
+    label: media.label,
+    altText: media.altText,
+    sequence: media.sequence,
+    isPrimary: media.isPrimary,
+    url: getStorageAdapter().getPublicUrl(media.mediaKey),
+  }));
+}
 function availability(record: { status: AssignmentStatus; startAt: Date | null; dueAt: Date | null; availableUntil: Date | null }, now = new Date()) {
   if (record.status === AssignmentStatus.CANCELLED) return { status: "CANCELLED", isAvailableNow: false, isUpcoming: false, isOverdue: false, isClosed: false };
   if (record.status === AssignmentStatus.ARCHIVED) return { status: "ARCHIVED", isAvailableNow: false, isUpcoming: false, isOverdue: false, isClosed: false };
@@ -40,11 +88,48 @@ function ensureSchedule(input: Pick<CreateAssignmentRequest | UpdateAssignmentRe
 }
 function pagination(page: number, limit: number, total: number) { const totalPages = Math.ceil(total / limit); return { page, limit, total, totalPages, hasNextPage: page < totalPages, hasPreviousPage: page > 1 }; }
 function dto(record: AssignmentRecord, now = new Date()) {
-  return { id: record.id, title: record.title, instructions: record.instructions, status: record.status, priority: record.priority, isRequired: record.isRequired, attemptsAllowed: record.attemptsAllowed, showResultsAfterCompletion: record.showResultsAfterCompletion, startAt: safeDate(record.startAt), dueAt: safeDate(record.dueAt), availableUntil: safeDate(record.availableUntil), activity: { id: record.digitalActivity.id, title: record.digitalActivity.title, rendererKey: record.digitalActivity.activityTemplate.rendererKey, status: record.digitalActivity.status }, school: record.school, assignedBy: { teacherId: record.assignedByTeacher.id, name: record.assignedByTeacher.fullName }, targets: { classCount: record.classTargets.length, studentCount: record.studentTargets.length, effectiveStudentCount: new Set([...record.classTargets.map((target) => target.classId), ...record.studentTargets.map((target) => target.studentId)]).size, classes: record.classTargets.map((target) => ({ id: target.schoolClass.id, className: target.schoolClass.className })), students: record.studentTargets.map((target) => ({ id: target.student.id, fullName: target.student.fullName, className: target.student.class.className })) }, availability: availability(record, now), createdAt: record.createdAt.toISOString(), updatedAt: record.updatedAt.toISOString() };
+  return {
+    id: record.id,
+    title: record.title,
+    instructions: record.instructions,
+    status: record.status,
+    priority: record.priority,
+    isRequired: record.isRequired,
+    attemptsAllowed: record.attemptsAllowed,
+    showResultsAfterCompletion: record.showResultsAfterCompletion,
+    startAt: safeDate(record.startAt),
+    dueAt: safeDate(record.dueAt),
+    availableUntil: safeDate(record.availableUntil),
+    activity: {
+      id: record.digitalActivity.id,
+      title: record.digitalActivity.title,
+      description: record.digitalActivity.description,
+      instructions: record.digitalActivity.instructions,
+      difficulty: record.digitalActivity.difficulty,
+      estimatedMinutes: record.digitalActivity.estimatedMinutes,
+      rendererKey: record.digitalActivity.activityTemplate.rendererKey,
+      templateCode: record.digitalActivity.activityTemplate.code,
+      templateName: record.digitalActivity.activityTemplate.name,
+      templateCategory: record.digitalActivity.activityTemplate.category,
+      status: record.digitalActivity.status,
+      media: safeActivityMedia(record.digitalActivity),
+    },
+    school: record.school,
+    assignedBy: { teacherId: record.assignedByTeacher.id, name: record.assignedByTeacher.fullName },
+    targets: {
+      classCount: record.classTargets.length,
+      studentCount: record.studentTargets.length,
+      effectiveStudentCount: new Set([...record.classTargets.map((target) => target.classId), ...record.studentTargets.map((target) => target.studentId)]).size,
+      classes: record.classTargets.map((target) => ({ id: target.schoolClass.id, className: target.schoolClass.className })),
+      students: record.studentTargets.map((target) => ({ id: target.student.id, studentId: target.student.studentId, fullName: target.student.fullName, className: target.student.class.className, remedialSkill: target.student.remedialSkill })),
+    },
+    availability: availability(record, now),
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
 }
 async function fetchAssignment(id: string) { const record = await prisma.assignment.findUnique({ where: { id }, include: assignmentInclude }); if (!record) throw notFound(); return record; }
 function studentRecipientIds(record: AssignmentRecord): string[] { return [...new Set([...record.studentTargets.map((t) => t.studentId)])]; }
-function safeActivityItems(record: AssignmentRecord) { return record.digitalActivity.activityTemplate.rendererKey; }
 export async function createAssignment(input: CreateAssignmentRequest, context: AssignmentServiceContext, deps: Deps = {}) {
   requireManage(context.actor);
   const now = deps.now?.() ?? new Date();
@@ -108,30 +193,37 @@ export async function createAssignment(input: CreateAssignmentRequest, context: 
   }
   const status = input.startAt && input.startAt > now ? AssignmentStatus.SCHEDULED : AssignmentStatus.ACTIVE;
   const resolvedAvailableUntil = input.availableUntil ?? input.dueAt ?? null;
-  const record = await prisma.$transaction(async (tx) => {
-    const created = await tx.assignment.create({
-      data: {
-        title: input.title.trim(),
-        instructions: input.instructions ?? null,
-        digitalActivityId: input.digitalActivityId,
-        schoolId: school.id,
-        assignedByTeacherId: teacher.id,
-        priority: input.priority,
-        startAt: input.startAt ?? null,
-        dueAt: input.dueAt ?? null,
-        availableUntil: resolvedAvailableUntil,
-        isRequired: input.isRequired,
-        attemptsAllowed: input.attemptsAllowed ?? activity.attemptsAllowed ?? null,
-        showResultsAfterCompletion: input.showResultsAfterCompletion,
-        status,
-        publishedAt: now,
-      },
-      include: assignmentInclude,
+  let record: AssignmentRecord;
+  try {
+    record = await prisma.$transaction(async (tx) => {
+      const created = await tx.assignment.create({
+        data: {
+          title: input.title.trim(),
+          instructions: input.instructions ?? null,
+          digitalActivityId: input.digitalActivityId,
+          schoolId: school.id,
+          assignedByTeacherId: teacher.id,
+          priority: input.priority,
+          startAt: input.startAt ?? null,
+          dueAt: input.dueAt ?? null,
+          availableUntil: resolvedAvailableUntil,
+          isRequired: input.isRequired,
+          attemptsAllowed: input.attemptsAllowed ?? activity.attemptsAllowed ?? null,
+          showResultsAfterCompletion: input.showResultsAfterCompletion,
+          status,
+          publishedAt: now,
+        },
+        include: assignmentInclude,
+      });
+      if (classIds.length) await tx.assignmentClassTarget.createMany({ data: classIds.map((classId) => ({ assignmentId: created.id, classId })) });
+      if (studentIds.length) await tx.assignmentStudentTarget.createMany({ data: studentIds.map((studentId) => ({ assignmentId: created.id, studentId })) });
+      return tx.assignment.findUniqueOrThrow({ where: { id: created.id }, include: assignmentInclude });
     });
-    if (classIds.length) await tx.assignmentClassTarget.createMany({ data: classIds.map((classId) => ({ assignmentId: created.id, classId })) });
-    if (studentIds.length) await tx.assignmentStudentTarget.createMany({ data: studentIds.map((studentId) => ({ assignmentId: created.id, studentId })) });
-    return tx.assignment.findUniqueOrThrow({ where: { id: created.id }, include: assignmentInclude });
-  });
+  } catch (caught) {
+    const mapped = mapUniqueConstraintError(caught);
+    if (mapped) throw mapped;
+    throw caught;
+  }
   await dispatchAuditEvent({ actorUserId: context.actor.userId, actorProfileId: context.actor.profileId, actorRole: context.actor.role, actorName: null, action: "ASSIGNMENT_CREATED" as AuditEvent["action"], resourceType: "SYSTEM", resourceId: record.id, schoolId: record.schoolId, before: null, after: { title: record.title }, timestamp: now, requestIp: context.requestIp ?? null, userAgent: context.userAgent ?? null }, deps.auditDispatcher);
   return dto(record, now);
 }
@@ -149,7 +241,128 @@ function ensureTeacherOwnsAssignment(record: AssignmentRecord, context: Assignme
 export async function getAssignment(id: string, context: AssignmentServiceContext) { requireManage(context.actor); const record = await fetchAssignment(id); ensureTeacherOwnsAssignment(record, context); return dto(record); }
 export async function updateAssignment(id: string, input: UpdateAssignmentRequest, context: AssignmentServiceContext) { requireManage(context.actor); ensureSchedule(input); const record = await fetchAssignment(id); ensureTeacherOwnsAssignment(record, context); if (record.status !== AssignmentStatus.DRAFT && record.status !== AssignmentStatus.SCHEDULED && record.status !== AssignmentStatus.ACTIVE) throw err("ASSIGNMENT_NOT_EDITABLE", 409, "Tugasan tidak boleh diubah."); const updated = await prisma.assignment.update({ where: { id }, data: { ...(input.title !== undefined ? { title: input.title.trim() } : {}), ...(input.instructions !== undefined ? { instructions: input.instructions } : {}), ...(input.digitalActivityId !== undefined ? { digitalActivityId: input.digitalActivityId } : {}), ...(input.priority !== undefined ? { priority: input.priority } : {}), ...(input.startAt !== undefined ? { startAt: input.startAt } : {}), ...(input.dueAt !== undefined ? { dueAt: input.dueAt } : {}), ...(input.availableUntil !== undefined ? { availableUntil: input.availableUntil } : {}), ...(input.isRequired !== undefined ? { isRequired: input.isRequired } : {}), ...(input.attemptsAllowed !== undefined ? { attemptsAllowed: input.attemptsAllowed } : {}), ...(input.showResultsAfterCompletion !== undefined ? { showResultsAfterCompletion: input.showResultsAfterCompletion } : {}) }, include: assignmentInclude }); return dto(updated); }
 async function studentAssignmentsForActor(actor: AuthenticatedSession) { const student = await prisma.student.findUnique({ where: { id: actor.profileId }, select: { id: true, classId: true, schoolId: true } }); if (!student) throw notFound(); return student; }
-export async function listStudentAssignments(query: StudentAssignmentsQuery, context: AssignmentServiceContext) { requireStudent(context.actor); const student = await studentAssignmentsForActor(context.actor); const records = await prisma.assignment.findMany({ where: { schoolId: student.schoolId, status: { in: [AssignmentStatus.DRAFT, AssignmentStatus.SCHEDULED, AssignmentStatus.ACTIVE, AssignmentStatus.CLOSED, AssignmentStatus.CANCELLED, AssignmentStatus.ARCHIVED] }, OR: [{ studentTargets: { some: { studentId: student.id } } }, { classTargets: { some: { classId: student.classId } } }] }, include: assignmentInclude, orderBy: { createdAt: query.sortOrder } }); const filtered = records.filter((record) => { const a = availability(record); if (query.status === "UPCOMING") return a.status === "UPCOMING"; if (query.status === "AVAILABLE") return a.status === "AVAILABLE"; if (query.status === "OVERDUE") return a.status === "OVERDUE"; if (query.status === "CLOSED") return a.status === "CLOSED"; return true; }); return { assignments: filtered.map((record) => ({ id: record.id, title: record.title, instructions: record.instructions, priority: record.priority, isRequired: record.isRequired, startAt: safeDate(record.startAt), dueAt: safeDate(record.dueAt), availableUntil: safeDate(record.availableUntil), availabilityStatus: availability(record).status, activity: { id: record.digitalActivity.id, title: record.digitalActivity.title, rendererKey: record.digitalActivity.activityTemplate.rendererKey, estimatedMinutes: null }, teacher: { name: record.assignedByTeacher.fullName }, canOpen: availability(record).status === "AVAILABLE" || availability(record).status === "OVERDUE" })), pagination: pagination(query.page, query.limit, filtered.length) }; }
-export async function getStudentAssignment(id: string, context: AssignmentServiceContext) { requireStudent(context.actor); const student = await studentAssignmentsForActor(context.actor); const record = await fetchAssignment(id); if (!studentRecipientIds(record).includes(student.id) && !record.classTargets.some((target) => target.classId === student.classId)) throw notFound(); const a = availability(record); return { assignment: { ...dto(record), canOpen: a.status === "AVAILABLE" || a.status === "OVERDUE" }, activity: { id: record.digitalActivity.id, title: record.digitalActivity.title, instructions: record.digitalActivity.instructions, rendererKey: record.digitalActivity.activityTemplate.rendererKey, timeLimitSeconds: null, items: [] } }; }
-export async function getStudentAssignmentDelivery(id: string, context: AssignmentServiceContext) { requireStudent(context.actor); const student = await studentAssignmentsForActor(context.actor); const record = await fetchAssignment(id); if (!studentRecipientIds(record).includes(student.id) && !record.classTargets.some((target) => target.classId === student.classId)) throw notFound(); const a = availability(record); if (!(a.status === "AVAILABLE" || a.status === "OVERDUE")) throw err("ASSIGNMENT_NOT_AVAILABLE", 403, "Tugasan tidak tersedia."); const [attempt, activity] = await Promise.all([openOrResumeAttempt(id, context), studentDeliveryActivity(record.digitalActivity.id)]); return { attempt, assignment: { id: record.id, title: record.title, instructions: record.instructions, isRequired: record.isRequired, attemptsAllowed: record.attemptsAllowed, dueAt: safeDate(record.dueAt), availableUntil: safeDate(record.availableUntil), showResultsAfterCompletion: record.showResultsAfterCompletion }, activity, deliveryStatus: "AVAILABLE" }; }
+export async function listStudentAssignments(query: StudentAssignmentsQuery, context: AssignmentServiceContext) {
+  requireStudent(context.actor);
+  const student = await studentAssignmentsForActor(context.actor);
+  const records = await prisma.assignment.findMany({
+    where: {
+      schoolId: student.schoolId,
+      status: { in: [AssignmentStatus.DRAFT, AssignmentStatus.SCHEDULED, AssignmentStatus.ACTIVE, AssignmentStatus.CLOSED, AssignmentStatus.CANCELLED, AssignmentStatus.ARCHIVED] },
+      ...(query.priority ? { priority: query.priority } : {}),
+      ...(query.isRequired !== undefined ? { isRequired: query.isRequired } : {}),
+      ...(query.search
+        ? {
+          OR: [
+            { title: { contains: query.search, mode: "insensitive" } },
+            { instructions: { contains: query.search, mode: "insensitive" } },
+            { digitalActivity: { title: { contains: query.search, mode: "insensitive" } } },
+          ],
+        }
+        : {
+          OR: [
+            { studentTargets: { some: { studentId: student.id } } },
+            { classTargets: { some: { classId: student.classId } } },
+          ],
+        }),
+      ...(query.search
+        ? {
+          AND: [{
+            OR: [
+              { studentTargets: { some: { studentId: student.id } } },
+              { classTargets: { some: { classId: student.classId } } },
+            ],
+          }],
+        }
+        : {}),
+      ...(query.dueFrom || query.dueTo ? { dueAt: { ...(query.dueFrom ? { gte: query.dueFrom } : {}), ...(query.dueTo ? { lte: query.dueTo } : {}) } } : {}),
+    },
+    include: assignmentInclude,
+    orderBy: [{ startAt: "asc" }, { createdAt: query.sortOrder }],
+  });
+  const filtered = records.filter((record) => {
+    const currentAvailability = availability(record);
+    if (query.status === "UPCOMING") return currentAvailability.status === "UPCOMING";
+    if (query.status === "AVAILABLE") return currentAvailability.status === "AVAILABLE";
+    if (query.status === "OVERDUE") return currentAvailability.status === "OVERDUE";
+    if (query.status === "CLOSED") return ["CLOSED", "EXPIRED", "CANCELLED", "ARCHIVED"].includes(currentAvailability.status);
+    return true;
+  });
+  return {
+    assignments: filtered.map((record) => {
+      const currentAvailability = availability(record);
+      return {
+        id: record.id,
+        title: record.title,
+        instructions: record.instructions,
+        priority: record.priority,
+        isRequired: record.isRequired,
+        startAt: safeDate(record.startAt),
+        dueAt: safeDate(record.dueAt),
+        availableUntil: safeDate(record.availableUntil),
+        availabilityStatus: currentAvailability.status,
+        availability: currentAvailability,
+        activity: {
+          id: record.digitalActivity.id,
+          title: record.digitalActivity.title,
+          description: record.digitalActivity.description,
+          difficulty: record.digitalActivity.difficulty,
+          estimatedMinutes: record.digitalActivity.estimatedMinutes,
+          rendererKey: record.digitalActivity.activityTemplate.rendererKey,
+          templateName: record.digitalActivity.activityTemplate.name,
+          templateCategory: record.digitalActivity.activityTemplate.category,
+          media: safeActivityMedia(record.digitalActivity),
+        },
+        teacher: { name: record.assignedByTeacher.fullName },
+        canOpen: currentAvailability.status === "AVAILABLE",
+      };
+    }),
+    pagination: pagination(query.page, query.limit, filtered.length),
+  };
+}
+export async function getStudentAssignment(id: string, context: AssignmentServiceContext) {
+  requireStudent(context.actor);
+  const student = await studentAssignmentsForActor(context.actor);
+  const record = await fetchAssignment(id);
+  if (!studentRecipientIds(record).includes(student.id) && !record.classTargets.some((target) => target.classId === student.classId)) throw notFound();
+  const currentAvailability = availability(record);
+  return {
+    assignment: { ...dto(record), canOpen: currentAvailability.status === "AVAILABLE" },
+    activity: {
+      id: record.digitalActivity.id,
+      title: record.digitalActivity.title,
+      description: record.digitalActivity.description,
+      instructions: record.digitalActivity.instructions,
+      difficulty: record.digitalActivity.difficulty,
+      estimatedMinutes: record.digitalActivity.estimatedMinutes,
+      rendererKey: record.digitalActivity.activityTemplate.rendererKey,
+      templateName: record.digitalActivity.activityTemplate.name,
+      media: safeActivityMedia(record.digitalActivity),
+    },
+  };
+}
+export async function getStudentAssignmentDelivery(id: string, context: AssignmentServiceContext) {
+  requireStudent(context.actor);
+  const student = await studentAssignmentsForActor(context.actor);
+  const record = await fetchAssignment(id);
+  if (!studentRecipientIds(record).includes(student.id) && !record.classTargets.some((target) => target.classId === student.classId)) throw notFound();
+  const currentAvailability = availability(record);
+  if (currentAvailability.status !== "AVAILABLE") throw err("ASSIGNMENT_NOT_AVAILABLE", 403, "Tugasan tidak tersedia.");
+  const [attempt, activity] = await Promise.all([openOrResumeAttempt(id, context), studentDeliveryActivity(record.digitalActivity.id)]);
+  return {
+    attempt,
+    assignment: {
+      id: record.id,
+      title: record.title,
+      instructions: record.instructions,
+      isRequired: record.isRequired,
+      attemptsAllowed: record.attemptsAllowed,
+      dueAt: safeDate(record.dueAt),
+      availableUntil: safeDate(record.availableUntil),
+      showResultsAfterCompletion: record.showResultsAfterCompletion,
+      availability: currentAvailability,
+    },
+    activity,
+    deliveryStatus: "AVAILABLE",
+  };
+}
 export async function listParentChildrenAssignments(studentId: string, query: ParentAssignmentsQuery, context: AssignmentServiceContext) { requireParent(context.actor); const links = await prisma.parentStudent.findFirst({ where: { parent: { userId: context.actor.userId }, studentId }, select: { studentId: true } }); if (!links) throw notFound(); return listStudentAssignments(query as StudentAssignmentsQuery, { actor: { ...context.actor, role: UserRole.STUDENT, profileId: studentId } }); }
